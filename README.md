@@ -6,21 +6,25 @@ It runs over stdio and reads and edits online libraries at `https://api.zotero.o
 File transfers also use HTTPS storage URLs provided by Zotero, without forwarding
 your API key. The server never uses the Zotero desktop API.
 
-## Setup
+## MCP setup
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run
-`uv sync --locked` from this checkout. uv manages Python and the dependencies.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git.
+Configure your MCP client to launch a **stdio** server with this command:
 
-Add the following to a client that supports `mcpServers`. Replace the directory
-with the absolute path to this checkout. This configuration uses Zotero's
-public example library, so you can test it without a key.
+```sh
+uvx --from git+https://github.com/trustsquad/zotero-mcp.git zotero-mcp
+```
+
+`uvx` comes with uv and fetches the server directly from GitHub. To try it
+without an API key, set `ZOTERO_USER_ID` to `475425` in the server's environment
+to use Zotero's public example library. For clients that use `mcpServers` JSON:
 
 ```json
 {
   "mcpServers": {
     "zotero": {
-      "command": "uv",
-      "args": ["--directory", "/absolute/path/to/zotero-mcp", "run", "--locked", "zotero-mcp"],
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/trustsquad/zotero-mcp.git", "zotero-mcp"],
       "env": { "ZOTERO_USER_ID": "475425" }
     }
   }
@@ -28,8 +32,8 @@ public example library, so you can test it without a key.
 ```
 
 Restart the client and ask: “Search Zotero for ‘Zotero’, then give me an APA
-reference for the first result.” If the client can't find `uv`, use the
-absolute path from `which uv` as `command`.
+reference for the first result.” If the client can't find `uvx`, set `command`
+to the absolute path of the `uvx` executable.
 
 ### Connect your library
 
@@ -51,15 +55,9 @@ Pass `group_id` on any library tool to override the default for that call.
 Use `list_groups` to find group IDs for the configured user. Public groups
 with public library access can be queried by ID without any configuration.
 
-To keep credentials in a local file, put `ZOTERO_API_KEY=...` in an ignored
-`.env` in the project directory and add `--env-file`, `.env` as separate
-arguments after `run` in the client configuration. To launch manually:
-
-```sh
-uv run --env-file .env --locked zotero-mcp
-```
-
-The server waits for MCP messages on stdin.
+To keep credentials in a local file, put `ZOTERO_API_KEY=...` in a `.env` file.
+Add `--env-file` and the file's absolute path as separate arguments before
+`--from` in your client's `uvx` configuration.
 
 ## Tools
 
