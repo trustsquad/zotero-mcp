@@ -195,3 +195,7 @@ uv run ruff format --check .
 
 The tests use an in-process MCP client and a mock HTTP transport, with no
 Zotero credentials or network access required.
+
+## License
+
+[MIT](LICENSE)
