@@ -9,11 +9,13 @@ requires-python = ">=3.12"
 dependencies = [
     "fastmcp>=4.2.9,<5",
     "httpx>=0.29.0",
+    "oauthlib>=4.0.1",
     "pydantic>=2.14.4",
+    "starlette>=1.10.0",
 ]
 
 [project.scripts]
-zotero-mcp = "zotero_mcp.server:main"
+zotero-mcp = "zotero_mcp.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
@@ -25,6 +27,9 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.7",
 ]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }, { file = "README.md" }, { file = "LICENSE" }]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"

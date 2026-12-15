@@ -1,10 +1,5 @@
-from functools import partial
-
 import httpx
 import pytest
-
-from zotero_mcp import server
-from zotero_mcp.client import Zotero
 
 
 @pytest.fixture
@@ -15,13 +10,12 @@ def api(monkeypatch):
     requests = []
     responses = []
 
-    def handle(request):
+    async def handle(self, request):
+        await request.aread()
         requests.append(request)
         return responses.pop(0)
 
-    monkeypatch.setattr(
-        server, "Zotero", partial(Zotero, transport=httpx.MockTransport(handle))
-    )
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
     return requests, responses
 
 

@@ -1,8 +1,11 @@
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
+import httpx
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AuthProvider
+from fastmcp.tools import tool
 from pydantic import Field
 
 from . import files, writes
@@ -49,38 +52,7 @@ ExportFormat = Literal[
 ]
 
 
-@asynccontextmanager
-async def lifespan(_: FastMCP):
-    zotero = Zotero()
-    async with zotero.http:
-        yield {"zotero": zotero}
-
-
-mcp = FastMCP(
-    "Zotero",
-    instructions=(
-        "Read and edit synced Zotero libraries. Start with search_items or list_collections. "
-        "Pass the same group_id through subsequent calls. For paginated results, "
-        "pass next_start as start until null. Use list_children on a paper to find "
-        "attachment keys for get_fulltext, or on an attachment to read annotations. "
-        "Use get_item_template and write_objects for creation. Read current versions "
-        "before editing and check failed indexes in batch responses."
-    ),
-    tools=[
-        writes.get_item_template,
-        writes.generate_object_keys,
-        writes.write_objects,
-        writes.update_object,
-        writes.delete_object,
-        writes.delete_objects,
-        writes.delete_tags,
-        files.download_attachment,
-        files.upload_attachment,
-    ],
-    lifespan=lifespan,
-    mask_error_details=True,
-)
-read_tool = mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
+read_tool = tool(annotations={"readOnlyHint": True, "openWorldHint": True})
 
 
 def _summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -346,5 +318,55 @@ async def list_groups(ctx: Context, start: Start = 0, limit: Limit = 25) -> Page
     return await api.page(f"{await api.user_path()}/groups", start, limit)
 
 
-def main() -> None:
-    mcp.run(transport="stdio", show_banner=False)
+def create_server(
+    *,
+    auth: AuthProvider | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> FastMCP:
+    @asynccontextmanager
+    async def lifespan(_: FastMCP):
+        zotero = Zotero(session=auth is not None, transport=transport)
+        async with zotero.http:
+            yield {"zotero": zotero}
+
+    tools = [
+        search_items,
+        get_item,
+        list_children,
+        get_fulltext,
+        export_items,
+        list_collections,
+        get_collection,
+        list_tags,
+        list_saved_searches,
+        get_saved_search,
+        list_groups,
+        writes.get_item_template,
+        writes.generate_object_keys,
+        writes.write_objects,
+        writes.update_object,
+        writes.delete_object,
+        writes.delete_objects,
+        writes.delete_tags,
+    ]
+    if auth is None:
+        # These tools accept arbitrary paths on the machine running the server.
+        tools.extend([files.download_attachment, files.upload_attachment])
+    return FastMCP(
+        "Zotero",
+        instructions=(
+            "Read and edit synced Zotero libraries. Start with search_items or list_collections. "
+            "Pass the same group_id through subsequent calls. For paginated results, "
+            "pass next_start as start until null. Use list_children on a paper to find "
+            "attachment keys for get_fulltext, or on an attachment to read annotations. "
+            "Use get_item_template and write_objects for creation. Read current versions "
+            "before editing and check failed indexes in batch responses."
+        ),
+        tools=tools,
+        lifespan=lifespan,
+        auth=auth,
+        mask_error_details=True,
+    )
+
+
+mcp = create_server()

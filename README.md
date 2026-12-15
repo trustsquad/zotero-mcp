@@ -2,11 +2,77 @@
 
 A [FastMCP](https://github.com/PrefectHQ/fastmcp) server for the
 [Zotero Web API v3](https://www.zotero.org/support/dev/web_api/v3/basics).
-It runs over stdio and reads and edits online libraries at `https://api.zotero.org`.
+It runs over stdio or Streamable HTTP and reads and edits online libraries at
+`https://api.zotero.org`.
 File transfers also use HTTPS storage URLs provided by Zotero, without forwarding
 your API key. The server never uses the Zotero desktop API.
 
-## MCP setup
+Use [Streamable HTTP](#streamable-http) to sign in from an MCP client, or
+[stdio](#stdio-default) for a local process with access to attachment files.
+Both support searching, reading and editing libraries.
+
+## Streamable HTTP
+
+1. [Register a Zotero OAuth app](https://www.zotero.org/oauth/apps) with the
+   callback `http://127.0.0.1:8888/callback` for local use. Copy the **Client Key**
+   and **Client Secret** into the server's environment as `ZOTERO_CLIENT_KEY`
+   and `ZOTERO_CLIENT_SECRET`.
+2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git,
+   or use [Docker](#docker). With uv, run:
+
+   ```sh
+   uvx --from git+https://github.com/trustsquad/zotero-mcp.git zotero-mcp serve
+   ```
+
+3. Add **`http://127.0.0.1:8888/mcp`** as a Streamable HTTP server in your MCP
+   client. Connect, review the library, notes, write and group permissions on
+   Zotero's sign-in page, and approve access. Try `search_items` with `{}`.
+
+Each user signs in separately. FastMCP handles OAuth with PKCE for MCP clients.
+The server uses [Zotero's OAuth 1.0a exchange](https://www.zotero.org/support/dev/web_api/v3/oauth)
+to obtain a Web API key for each grant. The key stays on the server; clients
+receive short-lived MCP access tokens and rotating refresh tokens. HTTP ignores
+the stdio environment variables below. To revoke access, remove the key in
+[Zotero settings](https://www.zotero.org/settings/keys).
+
+FastMCP stores encrypted grants and client registrations under `oauth-proxy/`
+in its user data directory. Set `FASTMCP_HOME` to choose a private, persistent
+directory. Keep it, the app credentials and the public origin stable across
+restarts so clients can reconnect.
+
+Use `--host` and `--port` to change the listener. Behind an HTTPS reverse
+proxy, pass `--base-url https://mcp.example.com` and forward the entire origin,
+including OAuth and discovery routes. Register `https://mcp.example.com/callback`
+with Zotero and connect to `https://mcp.example.com/mcp`. Only loopback client
+callbacks are trusted by default. For hosted clients, add each trusted callback
+with `--client-redirect-uri https://client.example.com/callback` (repeatable).
+
+Client ID Metadata Documents (CIMD) are enabled by default. If a client's
+metadata URL resolves to a private address, add `--disable-cimd` to use Dynamic
+Client Registration at `/register` with compatible clients. Keep the
+`--client-redirect-uri` options for hosted callbacks.
+
+### Docker
+
+With the OAuth app credentials exported in your shell, run:
+
+```sh
+docker run --rm -p 127.0.0.1:8888:8888 \
+  -e ZOTERO_CLIENT_KEY -e ZOTERO_CLIENT_SECRET \
+  -v zotero-mcp-data:/data \
+  ghcr.io/trustsquad/zotero-mcp:latest
+```
+
+Connect to `http://127.0.0.1:8888/mcp`. For a reverse proxy, append
+`--base-url https://mcp.example.com` after the image name. The volume at
+`/data` preserves OAuth sessions across container replacements. The container
+runs as UID `10001`, which needs write access to `/data` for bind mounts.
+
+GitHub Actions builds Linux AMD64 and ARM64 images on pull requests to `main`.
+Pushes to `main` publish `latest` to GHCR, and Git tags matching `v*` publish
+the matching image tag. Both also publish a `sha-<short-commit>` tag.
+
+## Stdio (default)
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git.
 Configure your MCP client to launch a **stdio** server with this command:
@@ -44,6 +110,16 @@ permissions and the library owner's storage quota also apply.
 **Remove the example `ZOTERO_USER_ID`** and supply `ZOTERO_API_KEY` through
 the client's environment or secret settings. The server resolves your user
 ID from `/keys/current` once per process. Keys are sent as headers.
+
+Alternatively, with the OAuth app credentials and local callback from
+[Streamable HTTP](#streamable-http), run this once to create a key in your browser:
+
+```sh
+uvx --from git+https://github.com/trustsquad/zotero-mcp.git zotero-mcp login
+```
+
+Copy the printed `ZOTERO_API_KEY` into your client's secret settings. The
+stdio server only needs the key, not the app credentials.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -151,9 +227,10 @@ Arrays replace the **entire** list, even in a partial update. Read current
 memberships first and preserve the ones you want. On HTTP 412, check for a
 previously applied write or conflicting changes before submitting a new edit.
 
-## Attachment files
+## Attachment files (stdio only)
 
-Paths refer to files on the machine running the MCP server. Use absolute paths.
+`upload_attachment` and `download_attachment` use paths on the machine running
+the MCP server, so they are available only over stdio. Use absolute paths.
 The [Zotero File Storage protocol](https://www.zotero.org/support/dev/web_api/v3/file_upload)
 handles file hashes, timestamps and registration separately from item edits.
 

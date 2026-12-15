@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AccessToken
+from fastmcp.server.dependencies import get_access_token
 from pydantic import BaseModel
 
 
@@ -49,16 +51,34 @@ def response_version(response: httpx.Response) -> int | None:
     return int(value) if value.isdecimal() else None
 
 
+def _session_token() -> AccessToken:
+    token = get_access_token()
+    if (
+        not token
+        or not token.token
+        or not token.subject
+        or not token.subject.isdecimal()
+    ):
+        raise ToolError("Reconnect your MCP client to sign in to Zotero.")
+    return token
+
+
 class Zotero:
-    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None):
-        self._user_id = _configured_id("ZOTERO_USER_ID")
-        self._group_id = _configured_id("ZOTERO_GROUP_ID")
+    def __init__(
+        self,
+        *,
+        session: bool = False,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        self._session = session
+        self._user_id = None if session else _configured_id("ZOTERO_USER_ID")
+        self._group_id = None if session else _configured_id("ZOTERO_GROUP_ID")
         self._identity_lock = asyncio.Lock()
         self._slots = asyncio.Semaphore(4)
         self._resume_at = 0.0
         self._retry_delay = 1
         headers = {"Zotero-API-Version": "3", "User-Agent": "zotero-mcp/0.1.0"}
-        if key := os.getenv("ZOTERO_API_KEY", "").strip():
+        if not session and (key := os.getenv("ZOTERO_API_KEY", "").strip()):
             if not key.isascii() or not key.isprintable() or " " in key:
                 raise ValueError("Invalid ZOTERO_API_KEY. Check your Zotero key.")
             headers["Zotero-API-Key"] = key
@@ -67,6 +87,8 @@ class Zotero:
         )
 
     async def user_path(self) -> str:
+        if self._session:
+            return f"users/{_session_token().subject}"
         async with self._identity_lock:
             if self._user_id is None:
                 if "Zotero-API-Key" not in self.http.headers:
@@ -98,7 +120,7 @@ class Zotero:
             self._resume_at = max(self._resume_at, monotonic() + delay)
 
     def require_key(self) -> None:
-        if "Zotero-API-Key" not in self.http.headers:
+        if not self._session and "Zotero-API-Key" not in self.http.headers:
             raise ToolError("Set ZOTERO_API_KEY with write access to this library.")
 
     async def storage(
@@ -141,6 +163,10 @@ class Zotero:
         request = self.http.build_request(
             method, f"https://api.zotero.org/{path}", **kwargs
         )
+        if self._session:
+            # Only the connection pool is shared between signed-in accounts.
+            request.headers.pop("Cookie", None)
+            request.headers["Zotero-API-Key"] = _session_token().token
         async with self._slots:
             remaining = math.ceil(self._resume_at - monotonic())
             if remaining > 0:
