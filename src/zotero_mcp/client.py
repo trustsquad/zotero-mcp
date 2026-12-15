@@ -1,6 +1,7 @@
 """Shared Zotero Web API v3 client."""
 
 import asyncio
+import hashlib
 import math
 import os
 from time import monotonic
@@ -61,6 +62,14 @@ def _session_token() -> AccessToken:
     ):
         raise ToolError("Reconnect your MCP client to sign in to Zotero.")
     return token
+
+
+def session_grant() -> str:
+    token = _session_token()
+    if grant := token.claims.get("upstream_claims", {}).get("grant_id"):
+        return grant
+    # Grants created before file transfers were added have no explicit ID.
+    return hashlib.sha256(token.token.encode()).hexdigest()
 
 
 class Zotero:

@@ -8,7 +8,7 @@ from fastmcp.server.auth import AuthProvider
 from fastmcp.tools import tool
 from pydantic import Field
 
-from . import files, writes
+from . import files, http_files, writes
 from .client import Page, Zotero
 from .common import GroupID, Key, Keys
 from .common import get_client as _client
@@ -323,11 +323,17 @@ def create_server(
     auth: AuthProvider | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastMCP:
+    transfers = http_files.Transfers(str(auth.base_url)) if auth is not None else None
+
     @asynccontextmanager
     async def lifespan(_: FastMCP):
         zotero = Zotero(session=auth is not None, transport=transport)
         async with zotero.http:
-            yield {"zotero": zotero}
+            try:
+                yield {"zotero": zotero, "transfers": transfers}
+            finally:
+                if transfers:
+                    transfers.close()
 
     tools = [
         search_items,
@@ -352,7 +358,15 @@ def create_server(
     if auth is None:
         # These tools accept arbitrary paths on the machine running the server.
         tools.extend([files.download_attachment, files.upload_attachment])
-    return FastMCP(
+    else:
+        tools.extend(
+            [
+                http_files.download_attachment,
+                http_files.prepare_attachment_upload,
+                http_files.upload_attachment,
+            ]
+        )
+    server = FastMCP(
         "Zotero",
         instructions=(
             "Read and edit synced Zotero libraries. Start with search_items or list_collections. "
@@ -367,6 +381,9 @@ def create_server(
         auth=auth,
         mask_error_details=True,
     )
+    if transfers:
+        server.custom_route(http_files.ROUTE, methods=["PUT", "GET"])(transfers.handle)
+    return server
 
 
 mcp = create_server()

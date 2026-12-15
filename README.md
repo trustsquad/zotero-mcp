@@ -8,8 +8,8 @@ File transfers also use HTTPS storage URLs provided by Zotero, without forwardin
 your API key. The server never uses the Zotero desktop API.
 
 Use [Streamable HTTP](#streamable-http) to sign in from an MCP client, or
-[stdio](#stdio-default) for a local process with access to attachment files.
-Both support searching, reading and editing libraries.
+[stdio](#stdio-default) for a local process. Both support searching, reading
+and editing libraries, including [attachment files](#attachment-files).
 
 ## Streamable HTTP
 
@@ -227,12 +227,64 @@ Arrays replace the **entire** list, even in a partial update. Read current
 memberships first and preserve the ones you want. On HTTP 412, check for a
 previously applied write or conflicting changes before submitting a new edit.
 
-## Attachment files (stdio only)
+## Attachment files
 
-`upload_attachment` and `download_attachment` use paths on the machine running
-the MCP server, so they are available only over stdio. Use absolute paths.
 The [Zotero File Storage protocol](https://www.zotero.org/support/dev/web_api/v3/file_upload)
 handles file hashes, timestamps and registration separately from item edits.
+Use the **attachment** key, not its parent paper's key, for downloads and
+replacements. Pass `group_id` to `download_attachment` or `upload_attachment`
+for a group library.
+
+### HTTP transfers
+
+The MCP tools return one-use URLs for transferring bytes outside the conversation.
+Use an HTTP client such as `curl` on the machine with the file. The URLs are
+temporary bearer credentials: anyone with the URL can perform that one transfer.
+Keep them private, omit credentials and do not follow redirects.
+
+**Download:** Call `download_attachment` with `{"attachment_key":"FILE2345"}`.
+The server checks Zotero's file metadata and MD5 before returning `download_url`,
+`filename`, `filesize`, `mtime` (Unix milliseconds), `md5` and `previous_md5`.
+Use the URL for a single GET, choosing a new local filename:
+
+```sh
+curl --fail --no-clobber --output paper.pdf "$DOWNLOAD_URL"
+```
+
+Check the byte count and MD5 against the result. Keep `previous_md5` to replace
+the file later.
+
+**Upload:**
+
+1. Call `prepare_attachment_upload` with `filename` (no path), `filesize` in
+   bytes, and the new file's lowercase `md5`. Optionally include `mtime` in
+   Unix milliseconds. For example, on macOS, get the size and hash with
+   `wc -c < paper.pdf` and `md5 -q paper.pdf`.
+2. PUT the raw bytes to the returned `upload_url`:
+
+   ```sh
+   curl --fail --upload-file paper.pdf "$UPLOAD_URL"
+   ```
+
+3. After HTTP `204`, call `upload_attachment` with the returned `upload_id`
+   using the same OAuth grant. Include `parent_key` for a child attachment,
+   or omit it for a standalone file. To **replace** a file, pass `attachment_key`
+   and the original `previous_md5` instead. Only this final call writes to Zotero.
+
+Each URL expires after five minutes. A successful PUT gives you five minutes
+to finalize the upload. A failed transfer or finalization requires a fresh
+upload or download. If Zotero already created the attachment, reuse its key
+when retrying.
+
+Files are limited to 256 MiB each, with up to four transfers per grant and
+16 per server. The server streams through private temporary files, cleaned up
+on completion, error, expiry or shutdown. Pending transfers are local to one
+process. Route `/transfers/` to the same instance as `/mcp`, allow PUT and GET,
+and exclude transfer URLs from proxy access logs.
+
+### Stdio transfers
+
+Use absolute paths on the machine running the MCP server.
 
 - **New file:** call `upload_attachment` with `{"file_path":"/path/to/paper.pdf","parent_key":"ABCD2345"}`.
   Omit `parent_key` for a standalone attachment. `source_url` records the

@@ -6,6 +6,7 @@ import mimetypes
 import os
 import re
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, Any, BinaryIO, Literal
@@ -24,32 +25,53 @@ MD5 = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Algorithm = Literal["xdelta", "vcdiff", "bsdiff"]
 
 
+@dataclass(frozen=True, kw_only=True)
+class UploadTarget:
+    attachment_key: str | None
+    previous_md5: str | None
+    parent_key: str | None
+    title: str | None
+    content_type: str | None
+    source_url: str | None
+    write_token: str | None
+    group_id: int | None
+
+    def __post_init__(self):
+        if self.attachment_key and any(
+            (
+                self.parent_key,
+                self.title,
+                self.content_type,
+                self.source_url,
+                self.write_token,
+            )
+        ):
+            raise ToolError(
+                "Use attachment metadata and write_token only when creating an attachment."
+            )
+        if self.previous_md5 and not self.attachment_key:
+            raise ToolError("A replacement requires attachment_key.")
+
+
 async def _create_attachment(
-    api: Zotero,
-    library: str,
-    filename: str,
-    parent_key: str | None,
-    title: str | None,
-    content_type: str | None,
-    source_url: str | None,
-    write_token: str | None,
+    api: Zotero, library: str, filename: str, target: UploadTarget
 ) -> str:
-    mode = "imported_url" if source_url else "imported_file"
+    mode = "imported_url" if target.source_url else "imported_file"
     item = await api.object("items/new", itemType="attachment", linkMode=mode)
     item.update(
-        title=title or filename,
+        title=target.title or filename,
         filename=filename,
-        contentType=content_type
+        contentType=target.content_type
         or mimetypes.guess_type(filename)[0]
         or "application/octet-stream",
     )
-    if source_url:
-        item["url"] = source_url
-    if parent_key:
-        item["parentItem"] = parent_key
+    if target.source_url:
+        item["url"] = target.source_url
+    if target.parent_key:
+        item["parentItem"] = target.parent_key
         item.pop("collections", None)
     report = await post_objects(
-        api, f"{library}/items", [item], write_token=write_token
+        api, f"{library}/items", [item], write_token=target.write_token
     )
     if report.get("failed"):
         raise ToolError(
@@ -64,7 +86,7 @@ async def _create_attachment(
     return key
 
 
-async def _chunks(
+async def chunks(
     file: BinaryIO, prefix: bytes = b"", suffix: bytes = b""
 ) -> AsyncIterator[bytes]:
     if prefix:
@@ -106,7 +128,7 @@ async def _transfer(
                     "Content-Type": "application/octet-stream",
                     "Content-Length": str(os.fstat(diff.fileno()).st_size),
                 },
-                content=_chunks(diff),
+                content=chunks(diff),
                 expected=(204, 405, 500),
                 timeout=120,
             )
@@ -138,7 +160,7 @@ async def _transfer(
             "Content-Type": auth["contentType"],
             "Content-Length": str(len(prefix) + metadata["filesize"] + len(suffix)),
         },
-        content=_chunks(file, prefix, suffix),
+        content=chunks(file, prefix, suffix),
     )
     response = await api.request(
         "POST",
@@ -152,6 +174,46 @@ async def _transfer(
         "library_version": response_version(response),
         **fallback,
     }
+
+
+async def upload_file(
+    api: Zotero,
+    file: BinaryIO,
+    metadata: dict[str, Any],
+    target: UploadTarget,
+    *,
+    diff_path: Path | None = None,
+    algorithm: Algorithm = "xdelta",
+) -> dict[str, Any]:
+    library = await api.library(target.group_id)
+    attachment_key = target.attachment_key
+    try:
+        file.seek(0)
+        if not attachment_key:
+            attachment_key = await _create_attachment(
+                api, library, metadata["filename"], target
+            )
+        result = await _transfer(
+            api,
+            f"{library}/items/{attachment_key}/file",
+            file,
+            metadata,
+            target.previous_md5,
+            diff_path,
+            algorithm,
+        )
+    except (OSError, ToolError) as error:
+        reason = (
+            str(error)
+            if isinstance(error, ToolError)
+            else "Cannot read the local file."
+        )
+        if attachment_key:
+            reason = (
+                f"Attachment {attachment_key}: {reason} Check this key before retrying."
+            )
+        raise ToolError(reason) from None
+    return {"attachment_key": attachment_key, **metadata, **result}
 
 
 @write_tool
@@ -180,14 +242,16 @@ async def upload_attachment(
     """
     api = get_client(ctx)
     api.require_key()
-    if attachment_key and any(
-        (parent_key, title, content_type, source_url, write_token)
-    ):
-        raise ToolError(
-            "Use attachment metadata and write_token only when creating an attachment."
-        )
-    if previous_md5 and not attachment_key:
-        raise ToolError("A replacement requires attachment_key.")
+    target = UploadTarget(
+        attachment_key=attachment_key,
+        previous_md5=previous_md5,
+        parent_key=parent_key,
+        title=title,
+        content_type=content_type,
+        source_url=source_url,
+        write_token=write_token,
+        group_id=group_id,
+    )
     if diff_path and not previous_md5:
         raise ToolError("A binary diff requires attachment_key and previous_md5.")
     file_path = file_path.expanduser()
@@ -197,50 +261,21 @@ async def upload_attachment(
         raise ToolError(
             "Provide existing regular files for the upload and any binary diff."
         )
-    library = await api.library(group_id)
     try:
         with file_path.open("rb") as file:
             stat = os.fstat(file.fileno())
             digest = await asyncio.to_thread(hashlib.file_digest, file, "md5")
-            file.seek(0)
             metadata = {
                 "filename": file_path.name,
                 "filesize": stat.st_size,
                 "mtime": stat.st_mtime_ns // 1_000_000,
                 "md5": digest.hexdigest(),
             }
-            if not attachment_key:
-                attachment_key = await _create_attachment(
-                    api,
-                    library,
-                    file_path.name,
-                    parent_key,
-                    title,
-                    content_type,
-                    source_url,
-                    write_token,
-                )
-            result = await _transfer(
-                api,
-                f"{library}/items/{attachment_key}/file",
-                file,
-                metadata,
-                previous_md5,
-                diff_path,
-                algorithm,
+            return await upload_file(
+                api, file, metadata, target, diff_path=diff_path, algorithm=algorithm
             )
-    except (OSError, ToolError) as error:
-        reason = (
-            str(error)
-            if isinstance(error, ToolError)
-            else "Cannot read the local file."
-        )
-        if attachment_key:
-            reason = (
-                f"Attachment {attachment_key}: {reason} Check this key before retrying."
-            )
-        raise ToolError(reason) from None
-    return {"attachment_key": attachment_key, **metadata, **result}
+    except OSError:
+        raise ToolError("Cannot read the local file.") from None
 
 
 async def _download(api: Zotero, path: str) -> tuple[httpx.Response, str]:
@@ -259,6 +294,65 @@ async def _download(api: Zotero, path: str) -> tuple[httpx.Response, str]:
     return response, checksum.strip('"').lower()
 
 
+def validate_filename(filename: str) -> None:
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or not filename.isprintable()
+    ):
+        raise ToolError(
+            "Invalid attachment filename. Use a single filename without a path."
+        )
+
+
+async def download_file(
+    api: Zotero,
+    attachment_key: str,
+    group_id: int | None,
+    out: BinaryIO,
+    *,
+    max_size: int | None = None,
+) -> dict[str, Any]:
+    path = f"{await api.library(group_id)}/items/{attachment_key}"
+    data = (await api.object(path))["data"]
+    if data.get("itemType") != "attachment":
+        raise ToolError("An attachment key is required.")
+    response, checksum = await _download(api, path)
+    try:
+        if checksum != data.get("md5"):
+            data = (await api.object(path))["data"]
+        if not checksum or checksum != data.get("md5"):
+            raise ToolError(
+                "Stored file checksum is missing or differs from attachment metadata. Check WebDAV or sync status."
+            )
+        filename = data.get("filename", "")
+        validate_filename(filename)
+        size = 0
+        digest = hashlib.md5(usedforsecurity=False)
+        async for chunk in response.aiter_bytes(1024 * 1024):
+            size += len(chunk)
+            if max_size is not None and size > max_size:
+                raise ToolError(f"Attachment exceeds the {max_size} byte limit.")
+            digest.update(chunk)
+            await asyncio.to_thread(out.write, chunk)
+        if digest.hexdigest() != checksum:
+            raise ToolError("Downloaded bytes do not match the stored MD5.")
+        out.flush()
+        return {
+            "filename": filename,
+            "filesize": size,
+            "md5": checksum,
+            "mtime": int(data["mtime"]),
+        }
+    except (OSError, httpx.HTTPError):
+        raise ToolError("Could not download or save the attachment.") from None
+    finally:
+        await response.aclose()
+
+
 @tool(annotations={"readOnlyHint": False, "destructiveHint": False})
 async def download_attachment(
     ctx: Context, attachment_key: Key, directory: Path, group_id: GroupID | None = None
@@ -272,31 +366,11 @@ async def download_attachment(
     directory = directory.expanduser().resolve()
     if not directory.is_dir():
         raise ToolError("Specify an existing download directory.")
-    path = f"{await api.library(group_id)}/items/{attachment_key}"
-    data = (await api.object(path))["data"]
-    if data.get("itemType") != "attachment":
-        raise ToolError("An attachment key is required.")
-    response, checksum = await _download(api, path)
     try:
-        if checksum != data.get("md5"):
-            data = (await api.object(path))["data"]
-        if not checksum or checksum != data.get("md5"):
-            raise ToolError(
-                "Stored file checksum is missing or differs from attachment metadata. Check WebDAV or sync status."
-            )
-        filename = data.get("filename")
-        if not filename or filename in (".", "..") or Path(filename).name != filename:
-            raise ToolError("Zotero returned an invalid attachment filename.")
-        destination = directory / filename
-        digest = hashlib.md5(usedforsecurity=False)
         with NamedTemporaryFile(dir=directory) as out:
-            async for chunk in response.aiter_bytes(1024 * 1024):
-                digest.update(chunk)
-                await asyncio.to_thread(out.write, chunk)
-            if digest.hexdigest() != checksum:
-                raise ToolError("Downloaded bytes do not match the stored MD5.")
-            out.flush()
-            mtime = int(data["mtime"]) * 1_000_000
+            metadata = await download_file(api, attachment_key, group_id, out)
+            destination = directory / metadata["filename"]
+            mtime = metadata["mtime"] * 1_000_000
             os.utime(out.name, ns=(mtime, mtime))
             # Atomic publication without replacing a pre-existing file or symlink.
             os.link(out.name, destination)
@@ -304,12 +378,10 @@ async def download_attachment(
         raise ToolError(
             "The destination file already exists. Choose another directory."
         ) from None
-    except (OSError, httpx.HTTPError):
+    except OSError:
         raise ToolError("Could not download or save the attachment.") from None
-    finally:
-        await response.aclose()
     return {
         "attachment_key": attachment_key,
         "file_path": str(destination),
-        "previous_md5": checksum,
+        "previous_md5": metadata["md5"],
     }

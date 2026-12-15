@@ -1,6 +1,7 @@
 """Bridge FastMCP's OAuth 2.1 endpoints to Zotero's OAuth 1.0a key exchange."""
 
 import hashlib
+import secrets
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -74,7 +75,11 @@ class _TokenExchange:
         key = await self.app.access_key(token, secret, code)
         # FastMCP stores both fields encrypted and issues its own short-lived
         # access token and rotating refresh token to the MCP client.
-        return {"access_token": key, "refresh_token": key}
+        return {
+            "access_token": key,
+            "refresh_token": key,
+            "grant_id": secrets.token_hex(16),
+        }
 
     async def refresh_token(self, *, refresh_token: str, **kwargs) -> dict[str, str]:
         # Zotero keys don't rotate. Check the grant instead of exchanging it.
@@ -120,6 +125,13 @@ class ZoteroOAuth(OAuthProxy):
     @asynccontextmanager
     async def _upstream_oauth_client(self):
         yield self._exchange
+
+    async def _extract_upstream_claims(self, idp_tokens):
+        # Keep the same grant identity across MCP token refreshes, even if
+        # multiple authorizations belong to the same Zotero user.
+        if grant_id := idp_tokens.get("grant_id"):
+            return {"grant_id": grant_id}
+        return None
 
     def get_routes(self, mcp_path: str | None = None) -> list[Route]:
         routes = super().get_routes(mcp_path)
